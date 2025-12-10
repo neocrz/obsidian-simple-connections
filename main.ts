@@ -1,134 +1,227 @@
-import { App, Editor, MarkdownView, Modal, Notice, Plugin, PluginSettingTab, Setting } from 'obsidian';
+import { Plugin, ItemView, WorkspaceLeaf, TFile, requestUrl, Notice, setIcon } from 'obsidian';
 
-// Remember to rename these classes and interfaces!
+// --- CONFIGURATION ---
+const VIEW_TYPE = 'local-connections-view';
+// Ensure you have run: `ollama pull nomic-embed-text` in your terminal
+const OLLAMA_MODEL = 'qwen3-embedding:0.6b'// 'nomic-embed-text';
+const OLLAMA_URL = 'http://localhost:11434/api/embeddings';
 
-interface MyPluginSettings {
-	mySetting: string;
+// --- INTERFACES ---
+interface VectorStore {
+	[filePath: string]: number[];
 }
 
-const DEFAULT_SETTINGS: MyPluginSettings = {
-	mySetting: 'default'
-}
-
-export default class MyPlugin extends Plugin {
-	settings: MyPluginSettings;
+export default class LocalConnectionsPlugin extends Plugin {
+	vectorData: VectorStore = {};
+	view: ConnectionsView | null = null;
 
 	async onload() {
-		await this.loadSettings();
+		// 1. Load saved vectors from disk
+		this.vectorData = Object.assign({}, await this.loadData());
 
-		// This creates an icon in the left ribbon.
-		const ribbonIconEl = this.addRibbonIcon('dice', 'Sample Plugin', (_evt: MouseEvent) => {
-			// Called when the user clicks the icon.
-			new Notice('This is a notice!');
+		// 2. Register the Sidebar View
+		this.registerView(VIEW_TYPE, (leaf) => (this.view = new ConnectionsView(leaf, this)));
+
+		// 3. Add Ribbon Icon to open the view
+		this.addRibbonIcon('link', 'Open Local Connections', () => {
+			this.activateView();
 		});
-		// Perform additional things with the ribbon
-		ribbonIconEl.addClass('my-plugin-ribbon-class');
 
-		// This adds a status bar item to the bottom of the app. Does not work on mobile apps.
-		const statusBarItemEl = this.addStatusBarItem();
-		statusBarItemEl.setText('Status Bar Text');
+		// 4. Listen: When a file is modified, update its embedding
+		this.registerEvent(this.app.vault.on('modify', async (file) => {
+			if (file instanceof TFile && file.extension === 'md') {
+				await this.generateEmbedding(file);
+				if (this.view) this.view.update();
+			}
+		}));
 
-		// This adds a simple command that can be triggered anywhere
+		// 5. Listen: When user switches notes, update the view
+		this.registerEvent(this.app.workspace.on('active-leaf-change', () => {
+			if (this.view) this.view.update();
+		}));
+
+		// 6. Command: Index the specific file you are looking at manually
 		this.addCommand({
-			id: 'open-sample-modal-simple',
-			name: 'Open sample modal (simple)',
+			id: 'index-current-file',
+			name: 'Index Current File',
 			callback: () => {
-				new SampleModal(this.app).open();
-			}
-		});
-		// This adds an editor command that can perform some operation on the current editor instance
-		this.addCommand({
-			id: 'sample-editor-command',
-			name: 'Sample editor command',
-			editorCallback: (editor: Editor, _view: MarkdownView) => {
-				console.log(editor.getSelection());
-				editor.replaceSelection('Sample Editor Command');
-			}
-		});
-		// This adds a complex command that can check whether the current state of the app allows execution of the command
-		this.addCommand({
-			id: 'open-sample-modal-complex',
-			name: 'Open sample modal (complex)',
-			checkCallback: (checking: boolean) => {
-				// Conditions to check
-				const markdownView = this.app.workspace.getActiveViewOfType(MarkdownView);
-				if (markdownView) {
-					// If checking is true, we're simply "checking" if the command can be run.
-					// If checking is false, then we want to actually perform the operation.
-					if (!checking) {
-						new SampleModal(this.app).open();
-					}
-
-					// This command will only show up in Command Palette when the check function returns true
-					return true;
+				const file = this.app.workspace.getActiveFile();
+				if (file) {
+					this.generateEmbedding(file).then(() => {
+						new Notice(`Indexed: ${file.basename}`);
+						if (this.view) this.view.update();
+					});
 				}
 			}
 		});
 
-		// This adds a settings tab so the user can configure various aspects of the plugin
-		this.addSettingTab(new SampleSettingTab(this.app, this));
-
-		// If the plugin hooks up any global DOM events (on parts of the app that doesn't belong to this plugin)
-		// Using this function will automatically remove the event listener when this plugin is disabled.
-		this.registerDomEvent(document, 'click', (evt: MouseEvent) => {
-			console.log('click', evt);
+		// 7. Command: Index All Files (Bulk)
+		this.addCommand({
+			id: 'index-all-files',
+			name: 'Index Entire Vault (Ollama)',
+			callback: async () => {
+				const files = this.app.vault.getMarkdownFiles();
+				new Notice(`Starting indexing of ${files.length} files...`);
+				
+				for (const [index, file] of files.entries()) {
+					// Optional: Skip if already indexed to save time
+					// if (this.vectorData[file.path]) continue; 
+					
+					await this.generateEmbedding(file);
+					
+					// Update status every 10 files
+					if (index % 10 === 0) {
+						new Notice(`Indexed ${index}/${files.length}`);
+					}
+				}
+				new Notice('Vault Indexing Complete!');
+				if (this.view) this.view.update();
+			}
 		});
-
-		// When registering intervals, this function will automatically clear the interval when the plugin is disabled.
-		this.registerInterval(window.setInterval(() => console.log('setInterval'), 5 * 60 * 1000));
 	}
 
-	onunload() {
-
+	async onunload() {
+		this.app.workspace.detachLeavesOfType(VIEW_TYPE);
 	}
 
-	async loadSettings() {
-		this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+	// --- VIEW MANAGER ---
+	async activateView() {
+		const { workspace } = this.app;
+		let leaf = workspace.getLeavesOfType(VIEW_TYPE)[0];
+		if (!leaf) {
+			const rightLeaf = workspace.getRightLeaf(false);
+			if (rightLeaf) {
+				await rightLeaf.setViewState({ type: VIEW_TYPE, active: true });
+			}
+			leaf = workspace.getLeavesOfType(VIEW_TYPE)[0];
+		}
+		workspace.revealLeaf(leaf);
 	}
 
-	async saveSettings() {
-		await this.saveData(this.settings);
+	// --- CORE LOGIC: OLLAMA ---
+	async generateEmbedding(file: TFile) {
+		const content = await this.app.vault.read(file);
+		
+		// Clean content (remove markdown links images to save tokens)
+		const cleanContent = content
+			.replace(/!\[\[.*?\]\]/g, '') // Remove images
+			.replace(/\[\[.*?\]\]/g, '')  // Remove internal links (optional, keeps semantic focus)
+			.substring(0, 8000); // Truncate to avoid context limits
+
+		if (!cleanContent.trim()) return;
+
+		try {
+			const response = await requestUrl({
+				url: OLLAMA_URL,
+				method: 'POST',
+				body: JSON.stringify({
+					model: OLLAMA_MODEL,
+					prompt: cleanContent
+				})
+			});
+
+			const embedding = response.json.embedding;
+			
+			// Save to memory
+			this.vectorData[file.path] = embedding;
+			// Save to disk
+			await this.saveData(this.vectorData);
+			
+		} catch (error) {
+			console.error("Ollama Connection Failed. Is Ollama running?", error);
+			new Notice("Failed to connect to Ollama.");
+		}
 	}
 }
 
-class SampleModal extends Modal {
-	constructor(app: App) {
-		super(app);
-	}
+// --- UI COMPONENT ---
+class ConnectionsView extends ItemView {
+	plugin: LocalConnectionsPlugin;
 
-	onOpen() {
-		const {contentEl} = this;
-		contentEl.setText('Woah!');
-	}
-
-	onClose() {
-		const {contentEl} = this;
-		contentEl.empty();
-	}
-}
-
-class SampleSettingTab extends PluginSettingTab {
-	plugin: MyPlugin;
-
-	constructor(app: App, plugin: MyPlugin) {
-		super(app, plugin);
+	constructor(leaf: WorkspaceLeaf, plugin: LocalConnectionsPlugin) {
+		super(leaf);
 		this.plugin = plugin;
 	}
 
-	display(): void {
-		const {containerEl} = this;
+	getViewType() { return VIEW_TYPE; }
+	getDisplayText() { return 'Local Connections'; }
+	getIcon() { return 'link'; }
 
-		containerEl.empty();
+	async onOpen() {
+		this.update();
+	}
 
-		new Setting(containerEl)
-			.setName('Setting #1')
-			.setDesc('It\'s a secret')
-			.addText(text => text
-				.setPlaceholder('Enter your secret')
-				.setValue(this.plugin.settings.mySetting)
-				.onChange(async (value) => {
-					this.plugin.settings.mySetting = value;
-					await this.plugin.saveSettings();
-				}));
+	async update() {
+		const container = this.contentEl;
+		container.empty();
+		
+		const header = container.createEl('h4', { text: 'Related Notes' });
+		header.style.marginBottom = '10px';
+
+		const activeFile = this.app.workspace.getActiveFile();
+		if (!activeFile) {
+			container.createEl('p', { text: 'No active file.' });
+			return;
+		}
+
+		const activeVector = this.plugin.vectorData[activeFile.path];
+		if (!activeVector) {
+			const btn = container.createEl('button', { text: 'Index this note' });
+			btn.onclick = () => this.plugin.generateEmbedding(activeFile).then(() => this.update());
+			return;
+		}
+
+		// Calculate Scores
+		const scores: { path: string; score: number }[] = [];
+		for (const [path, vector] of Object.entries(this.plugin.vectorData)) {
+			if (path === activeFile.path) continue; // Skip self
+			const score = this.cosineSimilarity(activeVector, vector);
+			if (score > 0.4) { // Minimum relevance threshold
+				scores.push({ path, score });
+			}
+		}
+
+		// Sort and Display Top 10
+		scores.sort((a, b) => b.score - a.score);
+		const topResults = scores.slice(0, 10);
+
+		if (topResults.length === 0) {
+			container.createEl('p', { text: 'No connections found yet.' });
+			return;
+		}
+
+		const list = container.createEl('div', { cls: 'sc-list' });
+		
+		for (const item of topResults) {
+			const file = this.app.vault.getAbstractFileByPath(item.path);
+			if (!file) continue;
+
+			const row = list.createEl('div', { cls: 'sc-item' });
+			
+			// Score Bar
+			const percent = Math.round(item.score * 100);
+			const link = row.createEl('a', { 
+				text: file.name.replace('.md', ''), 
+				cls: 'sc-link' 
+			});
+			row.createEl('span', { text: `${percent}%`, cls: 'sc-score' });
+
+			link.onclick = () => {
+				this.app.workspace.openLinkText(item.path, '', false);
+			};
+		}
+	}
+
+	// --- MATH HELPER ---
+	cosineSimilarity(vecA: number[], vecB: number[]) {
+		let dot = 0;
+		let normA = 0;
+		let normB = 0;
+		for (let i = 0; i < vecA.length; i++) {
+			dot += vecA[i] * vecB[i];
+			normA += vecA[i] * vecA[i];
+			normB += vecB[i] * vecB[i];
+		}
+		return dot / (Math.sqrt(normA) * Math.sqrt(normB));
 	}
 }
