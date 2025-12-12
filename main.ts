@@ -2,14 +2,15 @@ import { Plugin, ItemView, WorkspaceLeaf, TFile, requestUrl, Notice, setIcon, de
 
 // --- CONFIGURATION ---
 const VIEW_TYPE = 'local-connections-view';
-const OLLAMA_MODEL = 'qwen3-embedding:0.6b'; // Updated Model
+const OLLAMA_MODEL = 'qwen3-embedding:0.6b'; 
 const OLLAMA_URL = 'http://localhost:11434/api/embeddings';
-const TARGET_FOLDER = 'Notes/'; // Only process files in this folder
+const TARGET_FOLDER = 'Notes/'; 
 
 // --- INTERFACES ---
 interface FileData {
 	vector: number[];
-	mtime: number; // Modification time to track changes
+	mtime: number; 
+	skipped?: boolean;
 }
 
 interface VectorStore {
@@ -24,44 +25,36 @@ export default class LocalConnectionsPlugin extends Plugin {
 	// Queue System
 	processingQueue: TFile[] = [];
 	isProcessing = false;
-	totalNotesInScope = 0; // Total files in "Notes" folder
+	totalNotesInScope = 0; 
 
 	async onload() {
-		// 1. Load Data
 		const loadedData = await this.loadData();
 		this.vectorData = loadedData || {};
 
-		// 2. Setup UI (View & Status Bar)
 		this.registerView(VIEW_TYPE, (leaf) => (this.view = new ConnectionsView(leaf, this)));
 		this.addRibbonIcon('link', 'Open Local Connections', () => this.activateView());
 		this.statusBarItem = this.addStatusBarItem();
 		this.updateStatusBar("Idle");
 
-		// 3. Register Events
-		
-		// Trigger processing on startup (after layout ready)
 		this.app.workspace.onLayoutReady(() => {
 			this.scanAndProcessVault();
 		});
 
-		// Listen for file changes
 		this.registerEvent(this.app.vault.on('modify', (file) => {
 			if (file instanceof TFile && file.extension === 'md') {
 				this.handleFileChange(file);
 			}
 		}));
 
-		// Listen for active leaf changes to update the sidebar view
 		this.registerEvent(this.app.workspace.on('active-leaf-change', () => {
 			if (this.view) this.view.update();
 		}));
 
-		// 4. Commands
 		this.addCommand({
 			id: 'force-reindex',
 			name: 'Force Re-index "Notes" Folder',
 			callback: () => {
-				this.scanAndProcessVault(true); // True = force re-index
+				this.scanAndProcessVault(true); 
 			}
 		});
 	}
@@ -74,18 +67,18 @@ export default class LocalConnectionsPlugin extends Plugin {
 
 	async scanAndProcessVault(force = false) {
 		const files = this.app.vault.getMarkdownFiles();
-		
-		// 1. Filter for "Notes/" directory
 		const targetFiles = files.filter(f => f.path.startsWith(TARGET_FOLDER));
 		this.totalNotesInScope = targetFiles.length;
 
-		// 2. Identify files that need processing
 		const filesToProcess: TFile[] = [];
 
 		for (const file of targetFiles) {
 			const stored = this.vectorData[file.path];
 			
-			// Condition: Not indexed OR File is newer than index OR Force flag
+			// Process if:
+			// 1. Not in DB
+			// 2. OR File is newer than DB entry
+			// 3. OR Forced
 			if (!stored || stored.mtime < file.stat.mtime || force) {
 				filesToProcess.push(file);
 			}
@@ -96,17 +89,13 @@ export default class LocalConnectionsPlugin extends Plugin {
 			return;
 		}
 
-		// 3. Add to queue and start
 		this.processingQueue.push(...filesToProcess);
 		new Notice(`Queueing ${filesToProcess.length} notes for embedding.`);
 		this.processQueue();
 	}
 
 	handleFileChange(file: TFile) {
-		// Only care about target folder
 		if (!file.path.startsWith(TARGET_FOLDER)) return;
-
-		// Add to queue if not already there
 		if (!this.processingQueue.includes(file)) {
 			this.processingQueue.push(file);
 			this.processQueue();
@@ -114,24 +103,23 @@ export default class LocalConnectionsPlugin extends Plugin {
 	}
 
 	async processQueue() {
-		if (this.isProcessing) return; // Prevent concurrent loops
+		if (this.isProcessing) return; 
 		this.isProcessing = true;
 
 		while (this.processingQueue.length > 0) {
 			const file = this.processingQueue.shift();
 			if (!file) continue;
 
-			// UI Update: Show "Remaining / Total" and Current File
-			const remaining = this.processingQueue.length + 1; // +1 includes current
+			const remaining = this.processingQueue.length + 1; 
 			this.updateStatusBar(
 				`Embedding: ${file.basename}`, 
-				`Queue: ${remaining}/${this.totalNotesInScope}`
+				`Queue: ${remaining}`
 			);
 
 			await this.generateEmbedding(file);
 			
-			// Optional: Small delay to let UI breathe
-			await new Promise(r => setTimeout(r, 50)); 
+			// Small delay to prevent UI freeze
+			await new Promise(r => setTimeout(r, 20)); 
 		}
 
 		this.isProcessing = false;
@@ -141,7 +129,6 @@ export default class LocalConnectionsPlugin extends Plugin {
 
 	updateStatusBar(text: string, count: string = "") {
 		if (this.statusBarItem) {
-			// Format: "Info | Count"
 			this.statusBarItem.setText(count ? `${text} | ${count}` : text);
 		}
 	}
@@ -149,15 +136,33 @@ export default class LocalConnectionsPlugin extends Plugin {
 	// --- OLLAMA API ---
 
 	async generateEmbedding(file: TFile) {
-		const content = await this.app.vault.read(file);
+		const rawContent = await this.app.vault.read(file);
+
+		// 1. Remove YAML Frontmatter
+		// Regex: Start of line, ---, anything in between, end ---, and any following whitespace
+		const contentWithoutFrontmatter = rawContent.replace(/^---\n[\s\S]*?\n---\s*/, '');
 		
-		// Clean content (remove markdown links/images to save tokens/noise)
-		const cleanContent = content
+		// 2. Clean content (remove links/images)
+		const cleanContent = contentWithoutFrontmatter
 			.replace(/!\[\[.*?\]\]/g, '') 
 			.replace(/\[\[.*?\]\]/g, '')  
-			.substring(0, 8000); 
+			.trim(); 
 
-		if (!cleanContent.trim()) return;
+		// 3. CHECK: Is there anything left?
+		if (cleanContent.length === 0) {
+			// Save as "Skipped" so we don't re-process it next reboot
+			this.vectorData[file.path] = {
+				vector: [],
+				mtime: file.stat.mtime,
+				skipped: true
+			};
+			await this.saveData(this.vectorData);
+			// console.log(`Skipped empty/metadata-only note: ${file.basename}`);
+			return;
+		}
+
+		// 4. Truncate and Send
+		const finalPrompt = cleanContent.substring(0, 8000);
 
 		try {
 			const response = await requestUrl({
@@ -165,19 +170,18 @@ export default class LocalConnectionsPlugin extends Plugin {
 				method: 'POST',
 				body: JSON.stringify({
 					model: OLLAMA_MODEL,
-					prompt: cleanContent
+					prompt: finalPrompt
 				})
 			});
 
 			const embedding = response.json.embedding;
 			
-			// Save structure: Vector + Modification Time
 			this.vectorData[file.path] = {
 				vector: embedding,
-				mtime: file.stat.mtime
+				mtime: file.stat.mtime,
+				skipped: false
 			};
 			
-			// Save to disk (debounced ideally, but direct here for safety)
 			await this.saveData(this.vectorData);
 			
 		} catch (error) {
@@ -201,7 +205,7 @@ export default class LocalConnectionsPlugin extends Plugin {
 	}
 }
 
-// --- SIDEBAR VIEW (SIMILARITY SEARCH) ---
+// --- SIDEBAR VIEW ---
 class ConnectionsView extends ItemView {
 	plugin: LocalConnectionsPlugin;
 
@@ -230,15 +234,20 @@ class ConnectionsView extends ItemView {
 			return;
 		}
 
-		// Only show connections for files in Notes/ or if they happen to be indexed
+		// Logic for displaying status in view
 		const activeData = this.plugin.vectorData[activeFile.path];
 		
 		if (!activeData) {
 			if (activeFile.path.startsWith(TARGET_FOLDER)) {
-				container.createEl('p', { text: 'Note queued for embedding...' });
+				container.createEl('p', { text: 'Processing...' });
 			} else {
-				container.createEl('p', { text: 'Note is outside "Notes" folder.' });
+				container.createEl('p', { text: 'Note outside "Notes" folder.' });
 			}
+			return;
+		}
+
+		if (activeData.skipped) {
+			container.createEl('p', { text: 'No content to connect (Metadata only).' });
 			return;
 		}
 
@@ -248,12 +257,9 @@ class ConnectionsView extends ItemView {
 
 		for (const [path, data] of Object.entries(this.plugin.vectorData)) {
 			if (path === activeFile.path) continue; 
-			
-			// Safeguard against old data format if user migrated
-			const vector = Array.isArray(data) ? data : data.vector; 
-			if (!vector) continue;
+			if (data.skipped || !data.vector || data.vector.length === 0) continue; // Skip empty files in search
 
-			const score = this.cosineSimilarity(activeVector, vector);
+			const score = this.cosineSimilarity(activeVector, data.vector);
 			if (score > 0.45) { 
 				scores.push({ path, score });
 			}
