@@ -145,7 +145,10 @@ export default class LocalConnectionsPlugin extends Plugin {
 		// 2. Clean content (remove links/images)
 		const cleanContent = contentWithoutFrontmatter
 			.replace(/!\[\[.*?\]\]/g, '') 
-			.replace(/\[\[.*?\]\]/g, '')  
+			.replace(/\[\[([^\]]+)\]\]/g, (match, content) => {
+				const parts = content.split('|');
+				return parts[parts.length - 1]; // Returns the last part (Alias or Name)
+			})
 			.trim(); 
 
 		// 3. CHECK: Is there anything left?
